@@ -55,6 +55,11 @@ def sample_project(tmp_path):
     cmd = ['git', 'clone', 'https://github.com/pypa/sampleproject']
     try:
         subprocess.check_call(cmd, cwd=str(tmp_path))
+        # pin the sampleproject revision contemporary with this release
+        subprocess.check_call(
+            ['git', 'checkout', 'd4ee05fdc03e848ed6e7065d8fe8e833a3c8c0b2'],
+            cwd=str(tmp_path / 'sampleproject'),
+        )
     except Exception:
         pytest.skip("Unable to clone sampleproject")
     return tmp_path / 'sampleproject'

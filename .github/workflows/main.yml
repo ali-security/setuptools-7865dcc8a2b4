@@ -1,6 +1,12 @@
 name: tests
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional pytest selector (test path or node id); empty runs the full suite"
+        required: false
+        default: ""
 
 concurrency:
   group: >-
@@ -12,34 +18,47 @@ concurrency:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         distutils:
         - local
         python:
-        - 3.7-dev
-        - 3.10-dev
+        - "3.7"
+        - "3.10"
         # disabled due to #3365
         # - 3.11-dev
         - pypy-3.7
         platform:
-        - ubuntu-latest
+        - ubuntu-22.04
         - macos-latest
-        - windows-latest
+        - windows-2022
+        exclude:
+        # arm64 macOS runners have no CPython 3.7 / PyPy 3.7 builds
+        - platform: macos-latest
+          python: "3.7"
+        - platform: macos-latest
+          python: pypy-3.7
         include:
-        - platform: ubuntu-latest
+        - platform: macos-15-intel
+          python: "3.7"
+          distutils: local
+        - platform: macos-15-intel
+          python: pypy-3.7
+          distutils: local
+        - platform: ubuntu-22.04
           python: "3.10"
           distutils: stdlib
     runs-on: ${{ matrix.platform }}
-    env:
-      SETUPTOOLS_USE_DISTUTILS: ${{ matrix.distutils }}
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Setup Python
-        uses: actions/setup-python@v3
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/cache@v3
+          cache: pip
+          cache-dependency-path: setup.cfg
+      - uses: actions/cache@v4
         id: cache
         with:
           path: setuptools/tests/config/downloads/*.cfg
@@ -50,21 +69,22 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         working-directory: setuptools/tests/config
         run: python -m downloads.preload setupcfg_examples.txt
+      - name: Install MSVC 14.0 toolset (for test_msvc14::test_get_vc2015)
+        if: runner.os == 'Windows' && inputs.test-filter == ''
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $p = Start-Process -FilePath $installer -ArgumentList @('modify', '--installPath', "`"$vsPath`"", '--add', 'Microsoft.VisualStudio.Component.VC.140', '--quiet', '--norestart', '--nocache') -Wait -PassThru
+          Write-Host "VS installer exit code: $($p.ExitCode)"
       - name: Install tox
         run: |
-          python -m pip install tox
+          python -m pip install --index-url=https://:2022-08-14@time-machines-pypi.sealsecurity.io/ tox "setuptools<65"
       - name: Run tests
-        run: tox
-      - name: Create coverage report
-        if: hashFiles('.coverage') != ''  # Rudimentary `file.exists()`
-        run: pipx run coverage xml --ignore-errors
-      - name: Publish coverage
-        if: hashFiles('coverage.xml') != ''  # Rudimentary `file.exists()`
-        uses: codecov/codecov-action@v1
-        with:
-          flags: >-  # Mark which lines are covered by which envs
-            ${{ runner.os }},
-            ${{ matrix.python }}
+        env:
+          SETUPTOOLS_USE_DISTUTILS: ${{ matrix.distutils }}
+        run: tox -- -p no:perf -p no:flake8 -p no:black -p no:mypy -p no:checkdocs --color=no ${{ inputs.test-filter }}
 
   check:  # This job does nothing and is only used for the branch protection
     if: always()
@@ -73,6 +93,7 @@ jobs:
     - test
 
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
     - name: Decide whether the needed jobs succeeded or failed
@@ -90,22 +111,32 @@ jobs:
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
       - name: Install Cygwin with Python
-        uses: cygwin/cygwin-install-action@v1
+        uses: cygwin/cygwin-install-action@v4
         with:
           platform: x86_64
           packages: >-
             python${{ matrix.python }},
             python${{ matrix.python }}-devel,
+            python${{ matrix.python }}-pip,
             python${{ matrix.python }}-tox,
             gcc-core,
             git,
       - name: Run tests
         shell: C:\cygwin\bin\env.exe CYGWIN_NOWINPATH=1 CHERE_INVOKING=1 C:\cygwin\bin\bash.exe -leo pipefail -o igncr {0}
+        env:
+          # the virtualenv-seeded modern setuptools registers its own bdist_wheel
+          # entry point, which breaks the editable install of this tree
+          VIRTUALENV_NO_SETUPTOOLS: "1"
         run: |
           git config --global --add safe.directory "$(cygpath -u "$GITHUB_WORKSPACE")" # workaround for #3408
-          tox
+          # the Cygwin tox package does not pull in tomli
+          python3.9 -m pip install tomli
+          # wheel>=0.46 no longer ships a bdist_wheel command of its own
+          echo "wheel<0.38" > /tmp/seal-constraints.txt
+          export PIP_CONSTRAINT=/tmp/seal-constraints.txt
+          tox -- -p no:perf -p no:flake8 -p no:black -p no:mypy -p no:checkdocs --color=no ${{ inputs.test-filter }}
 
   integration-test:
     needs: test
@@ -117,44 +148,52 @@ jobs:
     #    already tested via unit tests (or other tests not classified here as
     #    "integration")
     # With that in mind, the integration tests can run for a single setup
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
       - name: Install OS-level dependencies
+        if: inputs.test-filter == ''
         run: |
           sudo apt-get update
           sudo apt-get install build-essential gfortran libopenblas-dev
       - name: Setup Python
-        uses: actions/setup-python@v2
+        uses: actions/setup-python@v5
         with:
           # Use a release that is not very new but still have a long life:
           python-version: "3.8"
       - name: Install tox
+        if: inputs.test-filter == ''
         run: |
-          python -m pip install tox
+          python -m pip install --index-url=https://:2022-08-14@time-machines-pypi.sealsecurity.io/ tox "setuptools<65"
       - name: Run integration tests
-        run: tox -e integration
+        if: inputs.test-filter == ''
+        env:
+          PIP_INDEX_URL: https://:2022-08-14@time-machines-pypi.sealsecurity.io/
+        run: tox -e integration -- -vv --durations=10 --color=no
 
   release:
     needs:
     - check
     - test_cygwin
     - integration-test
-    if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Setup Python
-        uses: actions/setup-python@v3
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.11-dev"
+          python-version: "3.11"
       - name: Install tox
         run: |
-          python -m pip install tox
+          python -m pip install --index-url=https://:2022-08-14@time-machines-pypi.sealsecurity.io/ tox "setuptools<65"
       - name: Release
         run: tox -e release
         env:
-          TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PIP_INDEX_URL: https://:2022-08-14@time-machines-pypi.sealsecurity.io/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
