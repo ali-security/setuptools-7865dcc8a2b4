@@ -1,12 +1,12 @@
 import sys
 import os
+import subprocess
 import distutils.errors
 import platform
 import urllib.request
 import urllib.error
 import http.client
 
-import mock
 import pytest
 
 import setuptools.package_index
@@ -193,60 +193,160 @@ class TestPackageIndex:
             assert dists[0].version == ''
             assert dists[1].version == vc
 
-    def test_download_git_with_rev(self, tmpdir):
+    def test_download_git_with_rev(self, tmp_path, fake_process):
         url = 'git+https://github.example/group/project@master#egg=foo'
         index = setuptools.package_index.PackageIndex()
 
-        with mock.patch("os.system") as os_system_mock:
-            result = index.download(url, str(tmpdir))
+        expected_dir = tmp_path / 'project@master'
+        fake_process.register_subprocess([
+            'git',
+            'clone',
+            '--quiet',
+            'https://github.example/group/project',
+            str(expected_dir),
+        ])
+        fake_process.register_subprocess([
+            'git',
+            '-C',
+            str(expected_dir),
+            'checkout',
+            '--quiet',
+            'master'
+        ])
 
-        os_system_mock.assert_called()
+        result = index.download(url, tmp_path)
 
-        expected_dir = str(tmpdir / 'project@master')
-        expected = (
-            'git clone --quiet '
-            'https://github.example/group/project {expected_dir}'
-        ).format(**locals())
-        first_call_args = os_system_mock.call_args_list[0][0]
-        assert first_call_args == (expected,)
+        assert result == str(expected_dir)
+        assert len(fake_process.calls) == 2
 
-        tmpl = 'git -C {expected_dir} checkout --quiet master'
-        expected = tmpl.format(**locals())
-        assert os_system_mock.call_args_list[1][0] == (expected,)
-        assert result == expected_dir
-
-    def test_download_git_no_rev(self, tmpdir):
+    def test_download_git_no_rev(self, tmp_path, fake_process):
         url = 'git+https://github.example/group/project#egg=foo'
         index = setuptools.package_index.PackageIndex()
 
-        with mock.patch("os.system") as os_system_mock:
-            result = index.download(url, str(tmpdir))
+        expected_dir = tmp_path / 'project'
+        fake_process.register_subprocess([
+            'git',
+            'clone',
+            '--quiet',
+            'https://github.example/group/project',
+            str(expected_dir),
+        ])
+        index.download(url, tmp_path)
 
-        os_system_mock.assert_called()
-
-        expected_dir = str(tmpdir / 'project')
-        expected = (
-            'git clone --quiet '
-            'https://github.example/group/project {expected_dir}'
-        ).format(**locals())
-        os_system_mock.assert_called_once_with(expected)
-
-    def test_download_svn(self, tmpdir):
+    def test_download_svn(self, tmp_path, fake_process):
         url = 'svn+https://svn.example/project#egg=foo'
+        index = setuptools.package_index.PackageIndex()
+        expected_dir = tmp_path / 'project'
+        fake_process.register_subprocess([
+            'svn',
+            'checkout',
+            '-q',
+            'svn+https://svn.example/project',
+            str(expected_dir),
+        ])
+        with pytest.warns(UserWarning):
+            index.download(url, tmp_path)
+
+    @staticmethod
+    def _forbid_shell(monkeypatch):
+        def system(command):
+            raise AssertionError("command passed to a shell: %r" % (command,))
+
+        monkeypatch.setattr(os, 'system', system)
+
+    def test_download_git_no_shell_injection(
+            self, tmp_path, fake_process, monkeypatch):
+        """
+        Shell metacharacters in a git URL must not be interpreted by a shell.
+        """
+        self._forbid_shell(monkeypatch)
+        rev = 'master;touch${IFS}pwned'
+        url = 'git+https://github.example/group/project@' + rev + '#egg=foo'
+        index = setuptools.package_index.PackageIndex()
+
+        expected_dir = tmp_path / ('project@' + rev)
+        fake_process.register_subprocess([
+            'git',
+            'clone',
+            '--quiet',
+            'https://github.example/group/project',
+            str(expected_dir),
+        ])
+        fake_process.register_subprocess([
+            'git',
+            '-C',
+            str(expected_dir),
+            'checkout',
+            '--quiet',
+            rev,
+        ])
+
+        result = index.download(url, tmp_path)
+
+        assert result == str(expected_dir)
+        assert len(fake_process.calls) == 2
+
+    def test_download_hg_no_shell_injection(
+            self, tmp_path, fake_process, monkeypatch):
+        """
+        Shell metacharacters in a hg URL must not be interpreted by a shell.
+        """
+        self._forbid_shell(monkeypatch)
+        rev = 'default;touch${IFS}pwned'
+        url = 'hg+https://hg.example/project@' + rev + '#egg=foo'
+        index = setuptools.package_index.PackageIndex()
+
+        expected_dir = tmp_path / ('project@' + rev)
+        fake_process.register_subprocess([
+            'hg',
+            'clone',
+            '--quiet',
+            'https://hg.example/project',
+            str(expected_dir),
+        ])
+        fake_process.register_subprocess([
+            'hg',
+            '--cwd',
+            str(expected_dir),
+            'up',
+            '-C',
+            '-r',
+            rev,
+            '-q',
+        ])
+
+        result = index.download(url, tmp_path)
+
+        assert result == str(expected_dir)
+        assert len(fake_process.calls) == 2
+
+    def test_download_svn_no_shell_injection(self, tmp_path, monkeypatch):
+        """
+        Shell metacharacters in svn credentials must not be interpreted
+        by a shell.
+        """
+        self._forbid_shell(monkeypatch)
+        calls = []
+        monkeypatch.setattr(subprocess, 'check_call', calls.append)
+        url = 'svn:////user:pw;touch${IFS}pwned@svn.example/project#egg=foo'
         index = setuptools.package_index.PackageIndex()
 
         with pytest.warns(UserWarning):
-            with mock.patch("os.system") as os_system_mock:
-                result = index.download(url, str(tmpdir))
+            result = index.download(url, tmp_path)
 
-        os_system_mock.assert_called()
-
-        expected_dir = str(tmpdir / 'project')
-        expected = (
-            'svn checkout -q '
-            'svn+https://svn.example/project {expected_dir}'
-        ).format(**locals())
-        os_system_mock.assert_called_once_with(expected)
+        expected_dir = str(tmp_path / 'project')
+        assert result == expected_dir
+        assert len(calls) == 1
+        args = calls[0]
+        assert args[:5] == [
+            'svn',
+            'checkout',
+            '--username=user',
+            '--password=pw;touch${IFS}pwned',
+            '-q',
+        ]
+        assert args[-1] == expected_dir
+        assert len(args) == 7
 
 
 class TestContentCheckers:
