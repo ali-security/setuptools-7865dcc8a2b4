@@ -348,6 +348,73 @@ class TestPackageIndex:
         assert args[-1] == expected_dir
         assert len(args) == 7
 
+    def test_resolve_download_filename_prevents_path_traversal(self, tmp_path):
+        """
+        Absolute paths, path separators, drive letters and parent directory
+        references encoded in a download URL must not escape tmpdir.
+        CVE-2025-47273
+        """
+        resolve = setuptools.package_index.PackageIndex._resolve_download_filename
+        urls = [
+            'https://anyhost/%2fhome%2fuser%2f.ssh%2fauthorized_keys',
+            'https://anyhost/%2fetc%2fpasswd',
+            'https://anyhost/..%2f..%2f..%2fetc%2fpasswd',
+            'https://anyhost/..%5c..%5c..%5cevil.exe',
+            'https://anyhost/C:%5cevil.exe',
+            'https://anyhost/D:..%5cevil.exe',
+            'https://anyhost/..',
+        ]
+        for url in urls:
+            filename = resolve(url, tmp_path)
+            assert os.path.dirname(filename) == str(tmp_path), url
+
+        filename = resolve(urls[0], tmp_path)
+        assert os.path.basename(filename) == '_home_user_.ssh_authorized_keys'
+
+    def test_resolve_download_filename_regular_names(self, tmp_path):
+        resolve = setuptools.package_index.PackageIndex._resolve_download_filename
+        cases = [
+            ('https://files.example/pkgs/setuptools-78.1.0.tar.gz',
+             'setuptools-78.1.0.tar.gz'),
+            ('https://files.example/pkgs/foo-1.0.egg.zip', 'foo-1.0.egg'),
+            ('https://files.example/pkgs/foo..bar-1.0.zip', 'foo..bar-1.0.zip'),
+            ('https://files.example/', '__downloaded__'),
+        ]
+        for url, expected in cases:
+            assert resolve(url, tmp_path) == os.path.join(str(tmp_path), expected)
+
+    def test_resolve_download_filename_rejects_escape(self, tmp_path, monkeypatch):
+        """
+        A filename that resolves outside tmpdir is rejected even when
+        sanitization does not neutralize it. CVE-2025-47273
+        """
+        cls = setuptools.package_index.PackageIndex
+        monkeypatch.setattr(cls, '_sanitize', staticmethod(lambda name: name))
+        url = 'https://anyhost/%2fetc%2fpasswd'
+        with pytest.raises(ValueError, match="Invalid filename"):
+            cls._resolve_download_filename(url, tmp_path)
+
+    def test_download_url_path_traversal(self, tmp_path, monkeypatch):
+        """
+        PackageIndex.download must not write outside tmpdir when the URL
+        filename encodes an absolute path. CVE-2025-47273
+        """
+        targets = []
+
+        def download_other(url, filename):
+            targets.append(filename)
+            return filename
+
+        index = setuptools.package_index.PackageIndex()
+        monkeypatch.setattr(index, '_download_other', download_other)
+        url = 'https://anyhost/%2fhome%2fuser%2f.ssh%2fauthorized_keys'
+
+        result = index.download(url, tmp_path)
+
+        assert targets == [result]
+        assert os.path.dirname(result) == str(tmp_path)
+        assert os.path.basename(result) == '_home_user_.ssh_authorized_keys'
+
 
 class TestContentCheckers:
     def test_md5(self):
